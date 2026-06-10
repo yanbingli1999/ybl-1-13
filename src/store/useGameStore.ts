@@ -7,12 +7,19 @@ import {
   type DiagnosisResult,
   type ActionType,
   type AccidentType,
+  type PowerGrid,
+  type PowerLog,
+  type Medicine,
   initialEquipment,
+  initialPowerGrid,
   generatePetCase,
   generateInitialCases,
   generateTestCases,
   getDisease,
   getMedicine,
+  getActionPowerLabel,
+  getInitialMedicineStock,
+  medicines,
 } from '@/data/gameData'
 
 interface GameState {
@@ -20,6 +27,8 @@ interface GameState {
   activeCaseId: string | null
   player: Player
   equipment: Equipment[]
+  powerGrid: PowerGrid
+  powerLogs: PowerLog[]
   gamePhase: GamePhase
   accidentType: AccidentType | null
   diagnosisResult: DiagnosisResult | null
@@ -27,6 +36,8 @@ interface GameState {
   selectedMedicineId: string | null
   showMedicineSelector: boolean
   pendingAction: 'medicate' | 'inject' | 'feed' | null
+  medicineStock: Record<string, number>
+  restockMessage: string | null
 
   selectCase: (id: string) => void
   examine: () => void
@@ -43,6 +54,18 @@ interface GameState {
   generateNewCase: () => void
   loadTestCases: () => void
   resetGame: () => void
+  consumePower: (equipmentId: string, amount: number) => { success: boolean; reason?: string }
+  rechargeBattery: (equipmentId: string, amount: number) => void
+  triggerBlackout: (duration: number) => void
+  restorePower: () => void
+  setPowerPriority: (priority: ActionType[]) => void
+  toggleEquipmentPower: (equipmentId: string, source: 'grid' | 'battery' | 'off') => void
+  addPowerLog: (type: PowerLog['type'], equipmentId: string | null, message: string, amount: number) => void
+  refuelGenerator: (amount: number) => void
+  restockMedicine: (medicineId: string, amount: number) => { success: boolean; message: string }
+  restockMedicineToSafe: (medicineId: string) => { success: boolean; message: string }
+  restockAllToSafe: () => { success: boolean; message: string }
+  clearRestockMessage: () => void
 }
 
 const initialPlayer: Player = {
@@ -87,6 +110,8 @@ export const useGameStore = create<GameState>((set, get) => ({
   activeCaseId: null,
   player: { ...initialPlayer },
   equipment: initialEquipment.map(e => ({ ...e })),
+  powerGrid: { ...initialPowerGrid },
+  powerLogs: [],
   gamePhase: 'idle',
   accidentType: null,
   diagnosisResult: null,
@@ -100,6 +125,193 @@ export const useGameStore = create<GameState>((set, get) => ({
   selectedMedicineId: null,
   showMedicineSelector: false,
   pendingAction: null,
+  medicineStock: getInitialMedicineStock(),
+  restockMessage: null,
+
+  addPowerLog: (type, equipmentId, message, amount) => {
+    const log: PowerLog = {
+      id: `log_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      timestamp: Date.now(),
+      type,
+      equipmentId,
+      message,
+      amount,
+    }
+    set(state => ({
+      powerLogs: [log, ...state.powerLogs].slice(0, 50),
+    }))
+  },
+
+  consumePower: (equipmentId, amount) => {
+    const state = get()
+    const equip = state.equipment.find(e => e.id === equipmentId)
+    if (!equip) return { success: false, reason: '设备不存在' }
+
+    if (equip.status === 'damaged') return { success: false, reason: '设备已损坏' }
+
+    if (state.powerGrid.blackout) {
+      if (equip.powerSource === 'battery') {
+        if (equip.batteryLevel < amount) {
+          set({
+            equipment: state.equipment.map(e =>
+              e.id === equipmentId ? { ...e, status: 'low_power' as const } : e
+            ),
+          })
+          get().addPowerLog('low_battery', equipmentId, `${equip.name} 电池耗尽，无法工作`, -amount)
+          return { success: false, reason: '电池电量不足' }
+        }
+        const overloadRisk = amount > equip.overloadThreshold
+        if (overloadRisk) {
+          get().addPowerLog('overload', equipmentId, `${equip.name} 电池放电过载风险！`, amount)
+        }
+        set({
+          equipment: state.equipment.map(e =>
+            e.id === equipmentId
+              ? { ...e, batteryLevel: Math.max(0, e.batteryLevel - amount), status: overloadRisk ? 'overloaded' as const : 'normal' as const }
+              : e
+          ),
+        })
+        get().addPowerLog('consume', equipmentId, `${equip.name} 使用电池供电`, -amount)
+        return { success: true }
+      } else {
+        return { success: false, reason: '电网断电，请切换到电池供电' }
+      }
+    }
+
+    const priorityIndex = state.powerGrid.powerPriority.indexOf(equip.requiredAction)
+    const activeEquipCount = state.equipment.filter(e => e.powerSource === 'grid' && e.status !== 'damaged').length
+    const loadPerEquip = state.powerGrid.mainPower / Math.max(1, activeEquipCount)
+
+    if (amount > loadPerEquip && priorityIndex > 1) {
+      get().addPowerLog('low_battery', equipmentId, `${equip.name} 供电优先级不足，电量分配不够`, -amount)
+      return { success: false, reason: '供电优先级不足，请调整优先级' }
+    }
+
+    if (amount > equip.overloadThreshold) {
+      set({
+        equipment: state.equipment.map(e =>
+          e.id === equipmentId ? { ...e, status: 'overloaded' as const } : e
+        ),
+      })
+      get().addPowerLog('overload', equipmentId, `${equip.name} 耗电超过过载阈值！`, amount)
+      setTimeout(() => {
+        const currentState = get()
+        set({
+          equipment: currentState.equipment.map(e =>
+            e.id === equipmentId && e.status === 'overloaded' ? { ...e, status: 'normal' as const } : e
+          ),
+        })
+      }, 3000)
+    }
+
+    if (equip.powerSource === 'battery') {
+      if (equip.batteryLevel < amount) {
+        set({
+          equipment: state.equipment.map(e =>
+            e.id === equipmentId ? { ...e, status: 'low_power' as const } : e
+          ),
+        })
+        get().addPowerLog('low_battery', equipmentId, `${equip.name} 电池电量不足`, -amount)
+        return { success: false, reason: '电池电量不足' }
+      }
+      set({
+        equipment: state.equipment.map(e =>
+          e.id === equipmentId ? { ...e, batteryLevel: Math.max(0, e.batteryLevel - amount) } : e
+        ),
+      })
+      get().addPowerLog('consume', equipmentId, `${equip.name} 使用电池供电`, -amount)
+    } else {
+      const newMainPower = Math.max(0, state.powerGrid.mainPower - amount)
+      set({
+        powerGrid: { ...state.powerGrid, mainPower: newMainPower },
+      })
+      get().addPowerLog('consume', equipmentId, `${equip.name} 消耗电网电量`, -amount)
+
+      if (newMainPower < 20) {
+        get().addPowerLog('low_battery', null, '电网电量低于20%，请节约用电！', newMainPower)
+      }
+    }
+
+    return { success: true }
+  },
+
+  rechargeBattery: (equipmentId, amount) => {
+    const state = get()
+    const cost = amount * 0.5
+    if (state.player.coins < cost) return
+
+    set({
+      equipment: state.equipment.map(e =>
+        e.id === equipmentId
+          ? { ...e, batteryLevel: Math.min(e.batteryCapacity, e.batteryLevel + amount), status: 'normal' as const }
+          : e
+      ),
+      player: { ...state.player, coins: state.player.coins - cost },
+    })
+    get().addPowerLog('recharge', equipmentId, `为设备充电 ${amount} 单位`, amount)
+  },
+
+  triggerBlackout: (duration) => {
+    const state = get()
+    set({
+      powerGrid: { ...state.powerGrid, blackout: true, blackoutTimer: Date.now() + duration * 1000 },
+    })
+    get().addPowerLog('blackout', null, `电网断电！持续 ${duration} 秒`, 0)
+
+    setTimeout(() => {
+      get().restorePower()
+    }, duration * 1000)
+  },
+
+  restorePower: () => {
+    const state = get()
+    if (state.powerGrid.generatorFuel <= 0) {
+      get().addPowerLog('low_battery', null, '备用发电机燃料耗尽，无法恢复供电！', 0)
+      return
+    }
+
+    const fuelUsed = Math.min(20, state.powerGrid.generatorFuel)
+    set({
+      powerGrid: {
+        ...state.powerGrid,
+        blackout: false,
+        blackoutTimer: 0,
+        mainPower: state.powerGrid.maxPower,
+        generatorFuel: state.powerGrid.generatorFuel - fuelUsed,
+      },
+      equipment: state.equipment.map(e => ({
+        ...e,
+        status: e.status === 'low_power' || e.status === 'overloaded' ? 'normal' as const : e.status,
+      })),
+    })
+    get().addPowerLog('restore', null, `电网恢复供电，消耗发电机燃料 ${fuelUsed}`, fuelUsed)
+  },
+
+  setPowerPriority: (priority) => {
+    set({ powerGrid: { ...get().powerGrid, powerPriority: priority } })
+  },
+
+  toggleEquipmentPower: (equipmentId, source) => {
+    set({
+      equipment: get().equipment.map(e =>
+        e.id === equipmentId ? { ...e, powerSource: source } : e
+      ),
+    })
+  },
+
+  refuelGenerator: (amount) => {
+    const state = get()
+    const cost = amount * 2
+    if (state.player.coins < cost) return
+
+    set({
+      powerGrid: {
+        ...state.powerGrid,
+        generatorFuel: Math.min(state.powerGrid.maxGeneratorFuel, state.powerGrid.generatorFuel + amount),
+      },
+      player: { ...state.player, coins: state.player.coins - cost },
+    })
+  },
 
   selectCase: (id: string) => {
     const state = get()
@@ -119,230 +331,300 @@ export const useGameStore = create<GameState>((set, get) => ({
     if (!activeCase) return
 
     const scanner = state.equipment.find(e => e.requiredAction === 'examine')
-    if (scanner?.status !== 'normal') return
+    if (!scanner || scanner.status === 'damaged') return
     if (state.actionCooldowns.examine > Date.now()) return
 
-    const updatedCases = state.cases.map(c =>
-      c.id === activeCase.id ? { ...c, examined: true } : c
-    )
-
-    set({
-      cases: updatedCases,
-      actionCooldowns: { ...state.actionCooldowns, examine: Date.now() + 3000 },
-    })
-  },
-
-  medicate: () => {
-    set({ showMedicineSelector: true, pendingAction: 'medicate' })
-  },
-
-  inject: () => {
-    set({ showMedicineSelector: true, pendingAction: 'inject' })
-  },
-
-  feed: () => {
-    set({ showMedicineSelector: true, pendingAction: 'feed' })
-  },
-
-  isolate: () => {
-    get().performTreatment('isolate')
-  },
-
-  selectMedicine: (id: string) => {
-    const state = get()
-    const action = state.pendingAction
-    if (!action) return
-
-    const medicine = getMedicine(id)
-    if (medicine && state.player.coins < medicine.cost) {
-      const activeCase = state.cases.find(c => c.id === state.activeCaseId)
-      if (!activeCase) return
-
+    const powerResult = get().consumePower(scanner.id, scanner.powerConsumption)
+    if (!powerResult.success) {
       const disease = getDisease(activeCase.diseaseId)
-      const itemType = action === 'feed' ? '食物' : '药品'
       const result: DiagnosisResult = {
         success: false,
         diseaseName: disease?.name || '',
-        actionTaken: action,
-        correctAction: disease?.correctAction || 'medicate',
-        medicineUsed: id,
+        actionTaken: 'examine',
+        correctAction: disease?.correctAction || 'examine',
+        medicineUsed: null,
         correctMedicine: disease?.medicineId || null,
         coinsEarned: 0,
-        medicineCost: medicine.cost,
+        medicineCost: 0,
         accidentType: null,
         damagedEquipment: null,
-        message: `星币不足！${medicine.name} 需要 ${medicine.cost} ⬡，你只有 ${state.player.coins} ⬡`,
-        errorType: 'funds',
+        message: `检查失败：${powerResult.reason}`,
+        errorType: 'action',
       }
 
       set({
         gamePhase: 'result',
         diagnosisResult: result,
-        showMedicineSelector: false,
-        selectedMedicineId: null,
-        pendingAction: null,
+        player: {
+          ...state.player,
+          misdiagnosed: state.player.misdiagnosed + 1,
+        },
       })
       return
     }
 
-    get().performTreatment(action, id)
+    set({
+      cases: state.cases.map(c =>
+        c.id === activeCase.id ? { ...c, examined: true } : c
+      ),
+      actionCooldowns: {
+        ...state.actionCooldowns,
+        examine: Date.now() + 3000,
+      },
+    })
+  },
+
+  medicate: () => {
+    const state = get()
+    if (state.gamePhase === 'accident' || state.gamePhase === 'result') return
+    set({
+      showMedicineSelector: true,
+      pendingAction: 'medicate',
+      selectedMedicineId: null,
+    })
+  },
+
+  inject: () => {
+    const state = get()
+    if (state.gamePhase === 'accident' || state.gamePhase === 'result') return
+    set({
+      showMedicineSelector: true,
+      pendingAction: 'inject',
+      selectedMedicineId: null,
+    })
+  },
+
+  feed: () => {
+    const state = get()
+    if (state.gamePhase === 'accident' || state.gamePhase === 'result') return
+    set({
+      showMedicineSelector: true,
+      pendingAction: 'feed',
+      selectedMedicineId: null,
+    })
+  },
+
+  isolate: () => {
+    get().performTreatment('isolate', null)
+  },
+
+  selectMedicine: (id: string) => {
+    const state = get()
+    if (state.medicineStock[id] <= 0) {
+      set({ restockMessage: '药品库存不足，请先补货！' })
+      return
+    }
+    set({ selectedMedicineId: id })
+    const action = state.pendingAction
+    if (action) {
+      get().performTreatment(action, id)
+    }
   },
 
   cancelMedicineSelect: () => {
-    set({ showMedicineSelector: false, selectedMedicineId: null, pendingAction: null })
+    set({
+      showMedicineSelector: false,
+      selectedMedicineId: null,
+      pendingAction: null,
+    })
   },
 
-  performTreatment: (action: ActionType, medicineId?: string | null) => {
+  performTreatment: (action, medicineId) => {
     const state = get()
     const activeCase = state.cases.find(c => c.id === state.activeCaseId)
     if (!activeCase) return
 
+    const equip = state.equipment.find(e => e.requiredAction === action)
+    if (!equip || equip.status === 'damaged') return
+    if (state.actionCooldowns[action] > Date.now()) return
+
     const disease = getDisease(activeCase.diseaseId)
-    if (!disease) return
-
-    const requiredEquip = state.equipment.find(e => e.requiredAction === action)
-    if (requiredEquip?.status !== 'normal') return
-
-    const actionCorrect = action === disease.correctAction
-    const needsMedicine = disease.medicineId !== null
     const medicine = medicineId ? getMedicine(medicineId) : null
-    const medicineCorrect = !needsMedicine || (medicineId !== undefined && medicineId === disease.medicineId)
-    const medicineCost = medicine?.cost || 0
 
-    let errorType: 'action' | 'medicine' | null = null
-    if (!actionCorrect) errorType = 'action'
-    else if (actionCorrect && !medicineCorrect) errorType = 'medicine'
-
-    const isCorrect = actionCorrect && medicineCorrect
-
-    if (isCorrect) {
-      const coinsEarned = getCoinsForUrgency(activeCase.urgency)
-      const expGain = activeCase.urgency === 'high' ? 30 : activeCase.urgency === 'medium' ? 20 : 10
-      const netCoins = coinsEarned - medicineCost
-      const newExp = state.player.exp + expGain
-      const levelUp = newExp >= expPerLevel
-      const newLevel = levelUp ? state.player.level + 1 : state.player.level
-      const newExpAfterLevel = levelUp ? newExp - expPerLevel : newExp
-
-      const updatedCases = state.cases.map(c =>
-        c.id === activeCase.id ? { ...c, status: 'cured' as const } : c
-      )
-
-      const itemType = action === 'feed' ? '食物' : action === 'inject' ? '注射剂' : '药品'
-      let message = `诊断正确！${activeCase.petName} 的「${disease.name}」已治愈！`
-      if (medicineCost > 0) {
-        message += `（扣除${itemType}费 ${medicineCost} ⬡）`
-      }
-
-      const result: DiagnosisResult = {
-        success: true,
-        diseaseName: disease.name,
-        actionTaken: action,
-        correctAction: disease.correctAction,
-        medicineUsed: medicineId || null,
-        correctMedicine: disease.medicineId,
-        coinsEarned: netCoins,
-        medicineCost,
-        accidentType: null,
-        damagedEquipment: null,
-        message,
-        errorType: null,
-      }
-
-      set({
-        cases: updatedCases,
-        player: {
-          ...state.player,
-          coins: state.player.coins + netCoins,
-          level: newLevel,
-          exp: newExpAfterLevel,
-          cured: state.player.cured + 1,
-          totalIncome: state.player.totalIncome + coinsEarned,
-        },
-        gamePhase: 'result',
-        diagnosisResult: result,
-        showMedicineSelector: false,
-        selectedMedicineId: null,
-        pendingAction: null,
-      })
-    } else {
-      const penalty = getPenaltyForAccident(activeCase.urgency)
-      const totalDeduction = penalty + medicineCost
-      const damagedEquipId = disease.accidentType === 'bite'
-        ? requiredEquip?.id || null
-        : null
-
-      const updatedCases = state.cases.map(c =>
-        c.id === activeCase.id ? { ...c, status: 'accident' as const } : c
-      )
-
-      const updatedEquipment = damagedEquipId
-        ? state.equipment.map(e =>
-            e.id === damagedEquipId ? { ...e, status: 'damaged' as const } : e
-          )
-        : state.equipment
-
-      let message = ''
-      const itemType = action === 'feed' ? '食物' : action === 'inject' ? '注射剂' : '药品'
-      if (errorType === 'action') {
-        message = `误诊！${activeCase.petName} 患的是「${disease.name}」，应该${getActionLabel(disease.correctAction)}而不是${getActionLabel(action)}！`
-        if (medicineCost > 0) {
-          message += `（扣除${itemType}费 ${medicineCost} ⬡）`
+    let medicineCost = 0
+    if (medicine && medicineId) {
+      if (state.medicineStock[medicineId] <= 0) {
+        const result: DiagnosisResult = {
+          success: false,
+          diseaseName: disease?.name || '',
+          actionTaken: action,
+          correctAction: disease?.correctAction || 'examine',
+          medicineUsed: medicineId,
+          correctMedicine: disease?.medicineId || null,
+          coinsEarned: 0,
+          medicineCost: 0,
+          accidentType: null,
+          damagedEquipment: null,
+          message: `${medicine.name} 库存不足，请先补货`,
+          errorType: 'funds',
         }
-      } else if (errorType === 'medicine') {
-        const correctMed = disease.medicineId ? getMedicine(disease.medicineId) : null
-        const usedMed = medicineId ? getMedicine(medicineId) : null
-        message = `用错${itemType}了！${activeCase.petName} 患的是「${disease.name}」，应该用「${correctMed?.name || '正确物品'}」而不是「${usedMed?.name || '未知物品'}」！（扣除${itemType}费 ${medicineCost} ⬡）`
+        set({
+          gamePhase: 'result',
+          diagnosisResult: result,
+          showMedicineSelector: false,
+          pendingAction: null,
+          selectedMedicineId: null,
+        })
+        return
       }
+      medicineCost = medicine.cost
+    }
 
+    const powerResult = get().consumePower(equip.id, equip.powerConsumption)
+    if (!powerResult.success) {
       const result: DiagnosisResult = {
         success: false,
-        diseaseName: disease.name,
+        diseaseName: disease?.name || '',
         actionTaken: action,
-        correctAction: disease.correctAction,
+        correctAction: disease?.correctAction || 'examine',
         medicineUsed: medicineId || null,
-        correctMedicine: disease.medicineId,
-        coinsEarned: -totalDeduction,
-        medicineCost,
-        accidentType: disease.accidentType,
-        damagedEquipment: damagedEquipId,
-        message,
-        errorType,
+        correctMedicine: disease?.medicineId || null,
+        coinsEarned: 0,
+        medicineCost: 0,
+        accidentType: null,
+        damagedEquipment: null,
+        message: `${getActionLabel(action)}失败：${powerResult.reason}`,
+        errorType: 'action',
+      }
+
+      if (medicineId) {
+        set({
+          medicineStock: {
+            ...state.medicineStock,
+            [medicineId]: state.medicineStock[medicineId] - 1,
+          },
+        })
       }
 
       set({
-        cases: updatedCases,
-        equipment: updatedEquipment,
+        gamePhase: 'result',
+        diagnosisResult: result,
         player: {
           ...state.player,
-          coins: Math.max(0, state.player.coins - totalDeduction),
           misdiagnosed: state.player.misdiagnosed + 1,
         },
-        gamePhase: 'accident',
-        accidentType: disease.accidentType,
-        diagnosisResult: result,
         showMedicineSelector: false,
-        selectedMedicineId: null,
         pendingAction: null,
+        selectedMedicineId: null,
       })
+      return
     }
+
+    const isCorrectAction = disease?.correctAction === action
+    const isCorrectMedicine = !disease?.medicineId || disease.medicineId === medicineId
+    const success = isCorrectAction && isCorrectMedicine
+
+    const newStock = { ...state.medicineStock }
+    if (medicineId) {
+      newStock[medicineId] = Math.max(0, newStock[medicineId] - 1)
+    }
+
+    let coinsEarned = 0
+    let accidentType: AccidentType | null = null
+    let damagedEquipment: string | null = null
+    let message = ''
+    let errorType: 'action' | 'medicine' | 'funds' | null = null
+
+    if (success) {
+      coinsEarned = getCoinsForUrgency(activeCase.urgency)
+      message = `成功治愈了 ${activeCase.petName}！`
+
+      if (Math.random() < 0.15 && disease) {
+        accidentType = disease.accidentType
+        const equipIds = state.equipment.filter(e => e.status === 'normal').map(e => e.id)
+        if (equipIds.length > 0) {
+          damagedEquipment = equipIds[Math.floor(Math.random() * equipIds.length)]
+        }
+      }
+    } else {
+      coinsEarned = -getPenaltyForAccident(activeCase.urgency)
+      if (!isCorrectAction) {
+        errorType = 'action'
+        message = `治疗方式不对，${activeCase.petName} 的病情加重了...`
+      } else if (!isCorrectMedicine) {
+        errorType = 'medicine'
+        message = `药品用错了，${activeCase.petName} 出现了不良反应...`
+      }
+    }
+
+    const result: DiagnosisResult = {
+      success,
+      diseaseName: disease?.name || '',
+      actionTaken: action,
+      correctAction: disease?.correctAction || 'examine',
+      medicineUsed: medicineId || null,
+      correctMedicine: disease?.medicineId || null,
+      coinsEarned,
+      medicineCost,
+      accidentType,
+      damagedEquipment,
+      message,
+      errorType,
+    }
+
+    const newCases = state.cases.map(c =>
+      c.id === activeCase.id
+        ? { ...c, status: success ? 'cured' as const : (accidentType ? 'accident' as const : c.status) }
+        : c
+    )
+
+    const newEquipment = state.equipment.map(e =>
+      e.id === damagedEquipment ? { ...e, status: 'damaged' as const } : e
+    )
+
+    const newPlayer = {
+      ...state.player,
+      coins: state.player.coins + coinsEarned + (success ? 0 : 0),
+      cured: success ? state.player.cured + 1 : state.player.cured,
+      misdiagnosed: success ? state.player.misdiagnosed : state.player.misdiagnosed + 1,
+      totalIncome: success ? state.player.totalIncome + coinsEarned : state.player.totalIncome,
+      exp: state.player.exp + (success ? 20 : 5),
+    }
+
+    const expNeeded = newPlayer.level * expPerLevel
+    if (newPlayer.exp >= expNeeded) {
+      newPlayer.level += 1
+      newPlayer.exp -= expNeeded
+    }
+
+    set({
+      cases: newCases,
+      equipment: newEquipment,
+      player: newPlayer,
+      gamePhase: success ? (accidentType ? 'accident' : 'result') : 'result',
+      diagnosisResult: result,
+      accidentType: accidentType || state.accidentType,
+      medicineStock: newStock,
+      showMedicineSelector: false,
+      pendingAction: null,
+      selectedMedicineId: null,
+      actionCooldowns: {
+        ...state.actionCooldowns,
+        [action]: Date.now() + 2000,
+      },
+    })
   },
 
   repairEquipment: (id: string) => {
     const state = get()
     const equip = state.equipment.find(e => e.id === id)
-    if (!equip || equip.status === 'normal') return
+    if (!equip || equip.status !== 'damaged') return
     if (state.player.coins < equip.repairCost) return
 
     set({
       equipment: state.equipment.map(e =>
-        e.id === id ? { ...e, status: 'normal' as const } : e
+        e.id === id ? { ...e, status: 'repairing' as const } : e
       ),
-      player: {
-        ...state.player,
-        coins: state.player.coins - equip.repairCost,
-      },
+      player: { ...state.player, coins: state.player.coins - equip.repairCost },
     })
+
+    setTimeout(() => {
+      set(s => ({
+        equipment: s.equipment.map(e =>
+          e.id === id ? { ...e, status: 'normal' as const } : e
+        ),
+      }))
+    }, 3000)
   },
 
   dismissResult: () => {
@@ -401,6 +683,8 @@ export const useGameStore = create<GameState>((set, get) => ({
       activeCaseId: null,
       player: { ...initialPlayer },
       equipment: initialEquipment.map(e => ({ ...e })),
+      powerGrid: { ...initialPowerGrid },
+      powerLogs: [],
       gamePhase: 'idle',
       accidentType: null,
       diagnosisResult: null,
@@ -414,6 +698,128 @@ export const useGameStore = create<GameState>((set, get) => ({
       showMedicineSelector: false,
       selectedMedicineId: null,
       pendingAction: null,
+      medicineStock: getInitialMedicineStock(),
+      restockMessage: null,
     })
+  },
+
+  restockMedicine: (medicineId, amount) => {
+    const state = get()
+    const medicine = getMedicine(medicineId)
+    if (!medicine) return { success: false, message: '药品不存在' }
+
+    const currentStock = state.medicineStock[medicineId] || 0
+    const actualAmount = Math.min(amount, medicine.maxStock - currentStock)
+
+    if (actualAmount <= 0) {
+      set({ restockMessage: `${medicine.name} 库存已满，无需补货` })
+      return { success: false, message: '库存已满' }
+    }
+
+    const totalCost = actualAmount * medicine.restockPrice
+    if (state.player.coins < totalCost) {
+      const maxAffordable = Math.floor(state.player.coins / medicine.restockPrice)
+      if (maxAffordable <= 0) {
+        set({ restockMessage: `星币不足，无法购买 ${medicine.name}` })
+        return { success: false, message: '星币不足' }
+      }
+      const affordableAmount = Math.min(maxAffordable, medicine.maxStock - currentStock)
+      const affordableCost = affordableAmount * medicine.restockPrice
+      set({
+        medicineStock: {
+          ...state.medicineStock,
+          [medicineId]: currentStock + affordableAmount,
+        },
+        player: {
+          ...state.player,
+          coins: state.player.coins - affordableCost,
+        },
+        restockMessage: `星币不足！仅补购了 ${affordableAmount} 份 ${medicine.name}`,
+      })
+      return { success: true, message: `部分补货成功：${affordableAmount} 份` }
+    }
+
+    set({
+      medicineStock: {
+        ...state.medicineStock,
+        [medicineId]: currentStock + actualAmount,
+      },
+      player: {
+        ...state.player,
+        coins: state.player.coins - totalCost,
+      },
+      restockMessage: `成功补货 ${actualAmount} 份 ${medicine.name}，花费 ${totalCost} 星币`,
+    })
+    return { success: true, message: `补货成功：${actualAmount} 份` }
+  },
+
+  restockMedicineToSafe: (medicineId) => {
+    const state = get()
+    const medicine = getMedicine(medicineId)
+    if (!medicine) return { success: false, message: '药品不存在' }
+
+    const currentStock = state.medicineStock[medicineId] || 0
+    const amountNeeded = medicine.safeStock - currentStock
+
+    if (amountNeeded <= 0) {
+      set({ restockMessage: `${medicine.name} 库存高于安全线，无需补货` })
+      return { success: false, message: '库存充足' }
+    }
+
+    return get().restockMedicine(medicineId, amountNeeded)
+  },
+
+  restockAllToSafe: () => {
+    const state = get()
+    let totalRestocked = 0
+    let totalCost = 0
+    let anyPartial = false
+
+    const newStock = { ...state.medicineStock }
+    let remainingCoins = state.player.coins
+
+    for (const medicine of medicines) {
+      const currentStock = newStock[medicine.id] || 0
+      const amountNeeded = medicine.safeStock - currentStock
+      if (amountNeeded <= 0) continue
+
+      const maxAffordable = Math.floor(remainingCoins / medicine.restockPrice)
+      const actualAmount = Math.min(amountNeeded, maxAffordable, medicine.maxStock - currentStock)
+
+      if (actualAmount > 0) {
+        const cost = actualAmount * medicine.restockPrice
+        newStock[medicine.id] = currentStock + actualAmount
+        remainingCoins -= cost
+        totalRestocked += actualAmount
+        totalCost += cost
+        if (actualAmount < amountNeeded) {
+          anyPartial = true
+        }
+      } else if (amountNeeded > 0) {
+        anyPartial = true
+      }
+    }
+
+    if (totalRestocked === 0) {
+      set({ restockMessage: '所有药品库存充足，或星币不足无法补货' })
+      return { success: false, message: '无需补货' }
+    }
+
+    set({
+      medicineStock: newStock,
+      player: {
+        ...state.player,
+        coins: remainingCoins,
+      },
+      restockMessage: anyPartial
+        ? `部分补货完成：共补充 ${totalRestocked} 份药品，花费 ${totalCost} 星币。部分药品因星币不足未补至安全线`
+        : `全部补货完成：共补充 ${totalRestocked} 份药品，花费 ${totalCost} 星币`,
+    })
+
+    return { success: true, message: anyPartial ? '部分补货成功' : '全部补货成功' }
+  },
+
+  clearRestockMessage: () => {
+    set({ restockMessage: null })
   },
 }))

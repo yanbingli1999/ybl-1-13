@@ -21,6 +21,10 @@ export interface Medicine {
   effect: string
   color: string
   cost: number
+  maxStock: number
+  restockPrice: number
+  rarity: 'common' | 'uncommon' | 'rare' | 'epic'
+  safeStock: number
 }
 
 export interface Symptom {
@@ -33,9 +37,14 @@ export interface Symptom {
 export interface Equipment {
   id: string
   name: string
-  status: 'normal' | 'damaged' | 'repairing'
+  status: 'normal' | 'damaged' | 'repairing' | 'low_power' | 'overloaded'
   repairCost: number
   requiredAction: ActionType
+  powerSource: 'grid' | 'battery' | 'off'
+  batteryLevel: number
+  batteryCapacity: number
+  powerConsumption: number
+  overloadThreshold: number
 }
 
 export interface PetCase {
@@ -61,6 +70,25 @@ export interface Player {
 export type ActionType = 'examine' | 'medicate' | 'inject' | 'feed' | 'isolate'
 export type AccidentType = 'split' | 'float' | 'bite'
 export type GamePhase = 'idle' | 'diagnosing' | 'treating' | 'accident' | 'result'
+
+export interface PowerGrid {
+  mainPower: number
+  maxPower: number
+  blackout: boolean
+  blackoutTimer: number
+  generatorFuel: number
+  maxGeneratorFuel: number
+  powerPriority: ActionType[]
+}
+
+export interface PowerLog {
+  id: string
+  timestamp: number
+  type: 'consume' | 'recharge' | 'blackout' | 'restore' | 'low_battery' | 'overload'
+  equipmentId: string | null
+  message: string
+  amount: number
+}
 
 export interface DiagnosisResult {
   success: boolean
@@ -96,11 +124,11 @@ export const diseases: Disease[] = [
 ]
 
 export const medicines: Medicine[] = [
-  { id: 'stabilizer', name: '稳定剂', effect: '阻止分裂', color: '#00ff88', cost: 30 },
-  { id: 'gravity_pill', name: '重力丸', effect: '恢复引力', color: '#7b61ff', cost: 25 },
-  { id: 'cosmic_kibble', name: '宇宙粮', effect: '满足饥饿', color: '#ff8855', cost: 15 },
-  { id: 'soft_syrup', name: '软化糖浆', effect: '溶解晶体', color: '#00d4ff', cost: 35 },
-  { id: 'shine_serum', name: '闪光血清', effect: '驱散暗影', color: '#ffdd00', cost: 40 },
+  { id: 'stabilizer', name: '稳定剂', effect: '阻止分裂', color: '#00ff88', cost: 30, maxStock: 20, restockPrice: 20, rarity: 'uncommon', safeStock: 8 },
+  { id: 'gravity_pill', name: '重力丸', effect: '恢复引力', color: '#7b61ff', cost: 25, maxStock: 25, restockPrice: 15, rarity: 'common', safeStock: 10 },
+  { id: 'cosmic_kibble', name: '宇宙粮', effect: '满足饥饿', color: '#ff8855', cost: 15, maxStock: 30, restockPrice: 8, rarity: 'common', safeStock: 12 },
+  { id: 'soft_syrup', name: '软化糖浆', effect: '溶解晶体', color: '#00d4ff', cost: 35, maxStock: 15, restockPrice: 25, rarity: 'rare', safeStock: 6 },
+  { id: 'shine_serum', name: '闪光血清', effect: '驱散暗影', color: '#ffdd00', cost: 40, maxStock: 10, restockPrice: 35, rarity: 'epic', safeStock: 4 },
 ]
 
 export const symptoms: Symptom[] = [
@@ -113,12 +141,22 @@ export const symptoms: Symptom[] = [
 ]
 
 export const initialEquipment: Equipment[] = [
-  { id: 'scanner', name: '扫描仪', status: 'normal', repairCost: 50, requiredAction: 'examine' },
-  { id: 'injector', name: '注射器', status: 'normal', repairCost: 60, requiredAction: 'inject' },
-  { id: 'dispenser', name: '药品发放器', status: 'normal', repairCost: 45, requiredAction: 'medicate' },
-  { id: 'feeder', name: '喂食器', status: 'normal', repairCost: 30, requiredAction: 'feed' },
-  { id: 'isolation_unit', name: '隔离舱', status: 'normal', repairCost: 80, requiredAction: 'isolate' },
+  { id: 'scanner', name: '扫描仪', status: 'normal', repairCost: 50, requiredAction: 'examine', powerSource: 'grid', batteryLevel: 100, batteryCapacity: 100, powerConsumption: 15, overloadThreshold: 25 },
+  { id: 'injector', name: '注射器', status: 'normal', repairCost: 60, requiredAction: 'inject', powerSource: 'grid', batteryLevel: 80, batteryCapacity: 80, powerConsumption: 20, overloadThreshold: 30 },
+  { id: 'dispenser', name: '药品发放器', status: 'normal', repairCost: 45, requiredAction: 'medicate', powerSource: 'grid', batteryLevel: 60, batteryCapacity: 60, powerConsumption: 10, overloadThreshold: 20 },
+  { id: 'feeder', name: '喂食器', status: 'normal', repairCost: 30, requiredAction: 'feed', powerSource: 'grid', batteryLevel: 50, batteryCapacity: 50, powerConsumption: 8, overloadThreshold: 15 },
+  { id: 'isolation_unit', name: '隔离舱', status: 'normal', repairCost: 80, requiredAction: 'isolate', powerSource: 'grid', batteryLevel: 120, batteryCapacity: 120, powerConsumption: 25, overloadThreshold: 40 },
 ]
+
+export const initialPowerGrid: PowerGrid = {
+  mainPower: 100,
+  maxPower: 100,
+  blackout: false,
+  blackoutTimer: 0,
+  generatorFuel: 50,
+  maxGeneratorFuel: 100,
+  powerPriority: ['examine', 'medicate', 'inject', 'feed', 'isolate'],
+}
 
 const diseaseSymptomMap: Record<string, string[]> = {
   split_pox: ['spotted_skin'],
@@ -232,4 +270,40 @@ export function generateTestCases(): PetCase[] {
       examined: false,
     },
   ]
+}
+
+export function getActionPowerLabel(action: ActionType): string {
+  switch (action) {
+    case 'examine': return '检查'
+    case 'medicate': return '用药'
+    case 'inject': return '打针'
+    case 'feed': return '喂食'
+    case 'isolate': return '隔离'
+  }
+}
+
+export function getInitialMedicineStock(): Record<string, number> {
+  const stock: Record<string, number> = {}
+  for (const med of medicines) {
+    stock[med.id] = Math.floor(med.maxStock * 0.7)
+  }
+  return stock
+}
+
+export function getRarityLabel(rarity: Medicine['rarity']): string {
+  switch (rarity) {
+    case 'common': return '普通'
+    case 'uncommon': return '稀有'
+    case 'rare': return '珍贵'
+    case 'epic': return '史诗'
+  }
+}
+
+export function getRarityColor(rarity: Medicine['rarity']): string {
+  switch (rarity) {
+    case 'common': return '#9ca3af'
+    case 'uncommon': return '#22c55e'
+    case 'rare': return '#3b82f6'
+    case 'epic': return '#a855f7'
+  }
 }

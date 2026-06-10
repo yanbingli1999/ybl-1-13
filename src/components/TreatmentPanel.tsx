@@ -1,5 +1,5 @@
 import { useGameStore } from '@/store/useGameStore'
-import { getBreed, medicines } from '@/data/gameData'
+import { getBreed, medicines, getRarityLabel, getRarityColor } from '@/data/gameData'
 import type { ActionType } from '@/data/gameData'
 import {
   Search, Pill, Syringe, UtensilsCrossed, ShieldAlert, X
@@ -20,6 +20,7 @@ export default function TreatmentPanel() {
   const gamePhase = useGameStore(s => s.gamePhase)
   const showMedicineSelector = useGameStore(s => s.showMedicineSelector)
   const pendingAction = useGameStore(s => s.pendingAction)
+  const medicineStock = useGameStore(s => s.medicineStock)
   const loadTestCases = useGameStore(s => s.loadTestCases)
   const examine = useGameStore(s => s.examine)
   const medicate = useGameStore(s => s.medicate)
@@ -107,23 +108,57 @@ export default function TreatmentPanel() {
           </button>
           <h4 className="text-xs text-purple-400 mb-2 font-display tracking-wide">{selectorTitle}</h4>
           <div className="grid grid-cols-1 gap-1.5">
-            {medicines.map(med => (
-              <button
-                key={med.id}
-                onClick={() => selectMedicine(med.id)}
-                className="flex items-center gap-3 p-2 rounded-lg bg-gray-800/60 border border-gray-700/40 hover:border-purple-600/40 transition-all text-left"
-              >
-                <div
-                  className="w-3 h-3 rounded-full flex-shrink-0"
-                  style={{ backgroundColor: med.color, boxShadow: `0 0 8px ${med.color}40` }}
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs text-gray-200">{med.name}</div>
-                  <div className="text-[10px] text-gray-500">{med.effect}</div>
-                </div>
-                <span className="text-[10px] text-yellow-500">{med.cost} ⬡</span>
-              </button>
-            ))}
+            {medicines.map(med => {
+              const stock = medicineStock[med.id] || 0
+              const isOutOfStock = stock <= 0
+              const isLowStock = stock <= med.safeStock
+              const rarityColor = getRarityColor(med.rarity)
+
+              return (
+                <button
+                  key={med.id}
+                  onClick={() => !isOutOfStock && selectMedicine(med.id)}
+                  disabled={isOutOfStock}
+                  className={`
+                    flex items-center gap-3 p-2 rounded-lg border transition-all text-left
+                    ${isOutOfStock
+                      ? 'bg-gray-800/30 border-gray-700/20 opacity-50 cursor-not-allowed'
+                      : 'bg-gray-800/60 border-gray-700/40 hover:border-purple-600/40 cursor-pointer'
+                    }
+                  `}
+                >
+                  <div
+                    className="w-3 h-3 rounded-full flex-shrink-0"
+                    style={{
+                      backgroundColor: isOutOfStock ? '#6b7280' : med.color,
+                      boxShadow: isOutOfStock ? 'none' : `0 0 8px ${med.color}40`,
+                    }}
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <div className={`text-xs ${isOutOfStock ? 'text-gray-500' : 'text-gray-200'}`}>
+                        {med.name}
+                      </div>
+                      <span
+                        className="text-[9px] px-1 py-0.5 rounded"
+                        style={{ color: rarityColor, backgroundColor: `${rarityColor}20` }}
+                      >
+                        {getRarityLabel(med.rarity)}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-gray-500">{med.effect}</div>
+                  </div>
+                  <div className="text-right flex-shrink-0">
+                    <div className={`text-[10px] ${isOutOfStock ? 'text-red-400' : isLowStock ? 'text-yellow-400' : 'text-green-400'}`}>
+                      库存: {stock}
+                    </div>
+                    <span className={`text-[10px] ${isOutOfStock ? 'text-gray-600' : 'text-yellow-500'}`}>
+                      {med.cost} ⬡
+                    </span>
+                  </div>
+                </button>
+              )
+            })}
           </div>
         </div>
       )}
